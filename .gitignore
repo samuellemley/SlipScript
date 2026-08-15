@@ -56,5 +56,12 @@ books.csv
 callnumber-strips-deploy/
 callnumber-strips-deploy.zip
 
+# ── Licensed brand fonts (not ours to redistribute) ───────────────────────────
+# Drop the actual .otf/.ttf files locally per make_callnumber_strips.py's
+# find_bundled_font() — never commit them. *.converted.ttf is a cache file
+# make_callnumber_strips.py generates next to a registered .otf.
+fonts/
+*.converted.ttf
+
 # ── Passenger restart trigger (created on the production server) ──────────────
 tmp/
