@@ -21,6 +21,9 @@ from fetch_callnumber_labels import (
     shorten_title,
     generate_barcode,
     update_item_barcode,
+    fetch_bib_record,
+    parse_505_contents,
+    extract_volume_number,
 )
 from make_callnumber_strips import Row, make_pdf
 
@@ -67,6 +70,9 @@ def fetch():
         return jsonify({"error": "No barcodes provided."}), 400
 
     rows, errors = [], []
+    # Cache 505-derived {volume_number: title} maps per mms_id so a
+    # multi-volume set's bib record is only fetched once per request.
+    bib_contents_cache = {}
 
     for barcode in barcodes:
         item = fetch_item(barcode, api_key, base_url)
@@ -76,6 +82,17 @@ def fetch():
 
         row = extract_row(item)
         row["short_title"] = shorten_title(item.get("bib_data", {}).get("title", ""))
+
+        # Match this item's volume against the bib's 505 contents note, if any.
+        row["contents_title"] = ""
+        mms_id = item.get("bib_data", {}).get("mms_id", "")
+        raw_enum = item.get("item_data", {}).get("enumeration_a", "").strip()
+        vol_num = extract_volume_number(raw_enum)
+        if mms_id and vol_num:
+            if mms_id not in bib_contents_cache:
+                bib_root = fetch_bib_record(mms_id, api_key, base_url)
+                bib_contents_cache[mms_id] = parse_505_contents(bib_root)
+            row["contents_title"] = bib_contents_cache[mms_id].get(vol_num, "")
 
         if mode == "new":
             new_bc = generate_barcode(api_key, base_url)
@@ -141,6 +158,8 @@ def generate():
     with_barcodes  = bool(data.get("with_barcodes", False))
     strips_per_page = int(data.get("strips_per_page", 4))
     miniature      = bool(data.get("miniature", False))
+    font_size_raw  = data.get("font_size")
+    font_size      = float(font_size_raw) if font_size_raw is not None else None
 
     if not rows_data:
         return jsonify({"error": "No rows to generate."}), 400
@@ -154,6 +173,8 @@ def generate():
             volume      = r.get("volume",       ""),
             copy_number = r.get("copy_number",  ""),
             barcode     = r.get("barcode",      ""),
+            contents_title = r.get("contents_title", ""),
+            room        = r.get("room",         ""),
         )
         for r in rows_data
     ]
@@ -176,6 +197,7 @@ def generate():
         strips_per_page = strips_per_page,
         with_barcodes   = with_barcodes,
         miniature       = miniature,
+        font_size       = font_size,
     )
 
     return send_file(

@@ -26,15 +26,218 @@ from __future__ import annotations
 
 import argparse
 import csv
+import re
+import sys
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from reportlab.graphics.barcode.code128 import Code128
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.units import inch
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFError, TTFont as ReportLabTTFont
 from reportlab.pdfgen import canvas
+
+
+# A brand font dropped into this folder (any single .otf/.ttf file) is
+# auto-registered and used as the default font — see find_bundled_font().
+FONTS_DIR = Path(__file__).parent / "fonts"
+
+_FONT_CACHE: dict = {}  # str(font_path) -> registered ReportLab font name
+
+
+def find_bundled_font(weight: str = "Regular") -> Optional[Path]:
+    """
+    Return the font file matching `weight` from FONTS_DIR, if any.
+
+    Matches on whole filename tokens (split on "-"/"_"/space), so a request
+    for "Italic" matches "MartinaPlantijn-Italic.otf" but not
+    "MartinaPlantijn-BoldItalic.otf" (that's one combined token,
+    "bolditalic", not "italic").
+
+    When weight="Regular" and no file is explicitly named that, falls back
+    to the first file alphabetically — plain alphabetical order alone would
+    otherwise pick "Black" or "Bold" over "Regular" for a family like
+    Martina Plantijn. Other weights (e.g. "Italic") return None if no exact
+    match exists, so callers can fall back to the base font instead.
+    """
+    if not FONTS_DIR.is_dir():
+        return None
+    candidates = sorted(FONTS_DIR.glob("*.otf")) + sorted(FONTS_DIR.glob("*.ttf"))
+    if not candidates:
+        return None
+
+    target = weight.lower()
+    for path in candidates:
+        if target in re.split(r"[-_ ]+", path.stem.lower()):
+            return path
+
+    return candidates[0] if target == "regular" else None
+
+
+def resolve_italic_font(font_name: str) -> str:
+    """
+    Return the font name to use for the italicized portion of the title
+    line, given the regular font already resolved for the document.
+
+    ReportLab's built-in fonts have known oblique/italic companions. For a
+    custom registered font, look for a sibling "*Italic*" file in FONTS_DIR
+    and register that; if none exists, fall back to the regular font name
+    (no italic style available) rather than mixing in an unrelated face.
+    """
+    builtin_italics = {
+        "Helvetica": "Helvetica-Oblique",
+        "Times-Roman": "Times-Italic",
+        "Courier": "Courier-Oblique",
+    }
+    if font_name in builtin_italics:
+        return builtin_italics[font_name]
+
+    italic_path = find_bundled_font("Italic")
+    if italic_path is None:
+        return font_name
+
+    try:
+        return register_font(italic_path)
+    except Exception as exc:
+        print(
+            f"[WARN] Could not register italic font {italic_path.name} "
+            f"({exc}); using {font_name} instead.",
+            file=sys.stderr,
+        )
+        return font_name
+
+
+def _convert_otf_to_ttf(otf_path: Path) -> Path:
+    """
+    Convert a PostScript/CFF-flavoured .otf to a TrueType-outline .ttf.
+
+    ReportLab's font embedder (reportlab.pdfbase.ttfonts.TTFont) only reads
+    the TrueType 'glyf' outline format and raises TTFError("... postscript
+    outlines are not supported") on a CFF-flavoured .otf — which is what
+    most modern branding/text fonts ship as. This redraws every glyph's
+    outline in TrueType form with fontTools + cu2qu (same approach as the
+    standalone `otf2ttf` tool) so ReportLab can embed it.
+
+    The converted copy is cached next to the source file and reused as
+    long as the source hasn't changed, so repeated PDF generations don't
+    re-convert the font every time.
+    """
+    ttf_path = otf_path.with_suffix(".converted.ttf")
+    if ttf_path.exists() and ttf_path.stat().st_mtime >= otf_path.stat().st_mtime:
+        return ttf_path
+
+    from cu2qu.pens import Cu2QuPen
+    from fontTools.pens.ttGlyphPen import TTGlyphPen
+    from fontTools.ttLib import TTFont as FontToolsFont, newTable
+
+    font = FontToolsFont(str(otf_path))
+    if "CFF " not in font:
+        raise ValueError(f"{otf_path.name} has no CFF table to convert.")
+
+    glyph_set = font.getGlyphSet()
+    glyph_order = font.getGlyphOrder()
+    quad_glyphs = {}
+    for name in glyph_order:
+        pen = TTGlyphPen(glyph_set)
+        glyph_set[name].draw(Cu2QuPen(pen, max_err=1.0, reverse_direction=True))
+        quad_glyphs[name] = pen.glyph()
+
+    font["loca"] = newTable("loca")
+    font["glyf"] = glyf = newTable("glyf")
+    glyf.glyphOrder = glyph_order
+    glyf.glyphs = quad_glyphs
+    del font["CFF "]
+    glyf.compile(font)
+
+    maxp = newTable("maxp")
+    maxp.tableVersion = 0x00010000
+    maxp.maxZones = 1
+    maxp.maxTwilightPoints = 0
+    maxp.maxStorage = 0
+    maxp.maxFunctionDefs = 0
+    maxp.maxInstructionDefs = 0
+    maxp.maxStackElements = 0
+    maxp.maxSizeOfInstructions = 0
+    maxp.maxComponentElements = max(
+        (len(getattr(g, "components", []) or []) for g in glyf.glyphs.values()),
+        default=0,
+    )
+    font["maxp"] = maxp
+    maxp.compile(font)
+
+    post = font["post"]
+    post.formatType = 2.0
+    post.extraNames = []
+    post.mapping = {}
+    post.glyphOrder = glyph_order
+    try:
+        post.compile(font)
+    except OverflowError:
+        post.formatType = 3
+
+    font.sfntVersion = "\000\001\000\000"
+    font.save(str(ttf_path))
+    return ttf_path
+
+
+def register_font(font_path: Path, font_name: Optional[str] = None) -> str:
+    """
+    Register a custom .ttf/.otf font file with ReportLab and return the
+    name to pass as `font_name` to make_pdf()/draw calls. Transparently
+    converts a CFF-flavoured .otf first if ReportLab can't read it directly
+    (see _convert_otf_to_ttf).
+    """
+    font_path = Path(font_path)
+    if not font_path.exists():
+        raise FileNotFoundError(f"Font file not found: {font_path}")
+
+    name = font_name or font_path.stem
+    if _FONT_CACHE.get(str(font_path)) == name:
+        return name
+
+    try:
+        pdfmetrics.registerFont(ReportLabTTFont(name, str(font_path)))
+    except TTFError as exc:
+        if "postscript outlines" not in str(exc).lower():
+            raise
+        try:
+            ttf_path = _convert_otf_to_ttf(font_path)
+        except ImportError as imp_exc:
+            raise RuntimeError(
+                f"{font_path.name} is a PostScript/CFF-flavoured .otf, which needs "
+                "converting before ReportLab can embed it, but the converter "
+                f"couldn't import a required package ({imp_exc}). Run: "
+                "pip install fonttools cu2qu"
+            ) from imp_exc
+        pdfmetrics.registerFont(ReportLabTTFont(name, str(ttf_path)))
+
+    _FONT_CACHE[str(font_path)] = name
+    return name
+
+
+LIBRARY_LABEL = "Carnegie Mellon University Libraries"
+LABEL_FONT = "Courier"  # monospace ("monotype") built-in PDF font
+
+
+def fit_font_size(
+    c: canvas.Canvas,
+    text: str,
+    font_name: str,
+    max_width: float,
+    start_size: float = 6.0,
+    min_size: float = 3.0,
+    step: float = 0.25,
+) -> float:
+    """Return the largest font size (down to min_size) at which text fits max_width."""
+    size = start_size
+    while size > min_size:
+        if c.stringWidth(text, font_name, size) <= max_width:
+            return size
+        size -= step
+    return min_size
 
 
 def _safe(text: str) -> str:
@@ -57,6 +260,8 @@ class Row:
     volume: str = ""
     copy_number: str = ""
     barcode: str = ""
+    contents_title: str = ""
+    room: str = ""
 
 
 def to_printable_ascii(s: str) -> str:
@@ -87,6 +292,8 @@ def read_csv(path: Path) -> List[Row]:
         has_barcode_col = "barcode" in header_map
         has_volume_col  = "volume" in header_map
         has_copy_col    = "copy_number" in header_map
+        has_contents_col = "contents_title" in header_map
+        has_room_col    = "room" in header_map
 
         for i, r in enumerate(reader, start=2):
             author = to_printable_ascii((r.get(header_map["author"]) or "").strip())
@@ -96,6 +303,11 @@ def read_csv(path: Path) -> List[Row]:
             volume  = to_printable_ascii((r.get(header_map["volume"]) or "").strip()) if has_volume_col else ""
             copy_number = to_printable_ascii((r.get(header_map["copy_number"]) or "").strip()) if has_copy_col else ""
             barcode = (r.get(header_map["barcode"]) or "").strip() if has_barcode_col else ""
+            contents_title = (
+                to_printable_ascii((r.get(header_map["contents_title"]) or "").strip())
+                if has_contents_col else ""
+            )
+            room = to_printable_ascii((r.get(header_map["room"]) or "").strip()) if has_room_col else ""
 
             if not (author or short_title or location or call_number):
                 continue
@@ -111,6 +323,8 @@ def read_csv(path: Path) -> List[Row]:
                     volume=volume,
                     copy_number=copy_number,
                     barcode=barcode,
+                    contents_title=contents_title,
+                    room=room,
                 )
             )
     return rows
@@ -165,91 +379,6 @@ def wrap_text(
             lines[-1] = "..."
 
     return lines
-
-
-def fits_row(
-    c: canvas.Canvas,
-    row: Row,
-    font_name: str,
-    font_size: float,
-    text_width: float,
-    middle_height: float,
-    max_middle_lines: int,
-    line_gap_extra: float,
-) -> bool:
-    location = (row.location or "").upper()
-    call_number = row.call_number or ""
-    middle = " - ".join([p for p in [row.author, row.short_title] if p])
-
-    if string_width(c, location, font_name, font_size) > text_width:
-        return False
-    if string_width(c, call_number, font_name, font_size) > text_width:
-        return False
-
-    line_gap = font_size + line_gap_extra
-    max_lines_by_height = int(middle_height // line_gap)
-    allowed_lines = max(1, min(max_middle_lines, max_lines_by_height))
-
-    wrapped = wrap_text(c, middle, font_name, font_size, text_width, allowed_lines)
-    needed_height = len(wrapped) * line_gap
-
-    # Need space for:
-    # location line + gap + middle block + gap + call number line
-    total_needed = (2 * font_size) + needed_height
-    return total_needed <= middle_height + (2 * font_size) + 0.01
-
-
-def choose_global_font_size(
-    rows: List[Row],
-    page_w: float,
-    page_h: float,
-    strip_w: float,
-    strip_h: float,
-    pad_x: float,
-    pad_top: float,
-    pad_bottom: float,
-    section_gap: float,
-    max_middle_lines: int,
-    font_name: str,
-    start_size: float = 12.0,
-    min_size: float = 6.0,
-    step: float = 0.25,
-) -> float:
-    scratch = canvas.Canvas("/dev/null", pagesize=(page_w, page_h))
-    text_width = strip_w - 2 * pad_x
-
-    sizes = [round(start_size - i * step, 2) for i in range(int((start_size - min_size) / step) + 1)]
-
-    for size in sizes:
-        line_gap = size + 1.0
-
-        # Available block height from top padding down to bottom padding
-        total_text_area = strip_h - pad_top - pad_bottom
-        reserved = (2 * size) + (2 * section_gap)  # location + call number + gaps
-        middle_height = total_text_area - reserved
-
-        if middle_height <= line_gap:
-            continue
-
-        ok = True
-        for row in rows:
-            if not fits_row(
-                scratch,
-                row,
-                font_name=font_name,
-                font_size=size,
-                text_width=text_width,
-                middle_height=middle_height,
-                max_middle_lines=max_middle_lines,
-                line_gap_extra=1.0,
-            ):
-                ok = False
-                break
-
-        if ok:
-            return size
-
-    return min_size
 
 
 def draw_trim_marks(
@@ -339,6 +468,9 @@ def draw_barcode_verso_page(
         bar_width = round(bar_width - 0.05, 3)
     bar_width = max(bar_width, 0.5)  # never go below 0.5 pt
 
+    label_gap = 3.0  # pts between label and barcode
+    label_font_size = fit_font_size(c, LIBRARY_LABEL, LABEL_FONT, max_bc_width)
+
     for col, row in enumerate(page_rows):
         if not row.barcode:
             continue
@@ -352,18 +484,24 @@ def draw_barcode_verso_page(
         )
 
         x_strip = col * strip_w
-        # Center horizontally in the strip
-        bc_x = x_strip + (strip_w - bc.width) / 2
         # Place at the bottom of the PDF strip — after short-edge flip this
         # becomes the top of the physical strip
         bc_y = y0 + (0.198 * inch)
 
-        # Rotate 180° around the barcode's own centre so it reads correctly
-        # after the short-edge (top-to-bottom) flip
+        group_height = bc_height + label_gap + label_font_size
+        cx = x_strip + strip_w / 2
+        cy = bc_y + group_height / 2
+
+        # Rotate 180° around the group's centre so both the label and the
+        # barcode read correctly after the short-edge (top-to-bottom) flip.
+        # Drawn in natural (unrotated) order — label above barcode — so that
+        # after the flip the label still appears above the barcode.
         c.saveState()
-        c.translate(bc_x + bc.width / 2, bc_y + bc.height / 2)
+        c.translate(cx, cy)
         c.rotate(180)
-        bc.drawOn(c, -bc.width / 2, -bc.height / 2)
+        bc.drawOn(c, -bc.width / 2, -group_height / 2)
+        c.setFont(LABEL_FONT, label_font_size)
+        c.drawCentredString(0, -group_height / 2 + bc_height + label_gap, LIBRARY_LABEL)
         c.restoreState()
 
 
@@ -373,11 +511,31 @@ def make_pdf(
     strips_per_page: int = 4,
     show_trim_marks: bool = True,
     strip_height_in: float = 10.0,
-    font_name: str = "Helvetica",
+    font_name: Optional[str] = None,
+    font_size: Optional[float] = None,
     max_middle_lines: int = 8,
     with_barcodes: bool = False,
     miniature: bool = False,
 ) -> None:
+    if font_name is None:
+        bundled = find_bundled_font()
+        font_name = "Helvetica"
+        if bundled:
+            try:
+                font_name = register_font(bundled)
+            except Exception as exc:
+                # A bad/unconvertible font file should never take down PDF
+                # generation entirely — fall back to Helvetica and keep going.
+                print(
+                    f"[WARN] Could not register bundled font {bundled.name} "
+                    f"({exc}); falling back to Helvetica.",
+                    file=sys.stderr,
+                )
+
+    # Short title / contents note render in italic; the author prefix (and
+    # the "-" separating it from the rest) stays in the regular weight.
+    italic_font_name = resolve_italic_font(font_name)
+
     page_w, page_h = letter  # 8.5 x 11 portrait
     c = canvas.Canvas(str(out_path), pagesize=(page_w, page_h))
 
@@ -396,9 +554,25 @@ def make_pdf(
     if strip_h > page_h + 0.01:
         raise ValueError("Strip height exceeds page height.")
 
-    # For standard layout, center the label area vertically on the sheet.
-    # For miniature, strips fill the full page so no centering offset is needed.
-    _std_y0 = (page_h - strip_h) / 2.0
+    # For standard layout, anchor the strip at the top of the sheet instead of
+    # centering it. Centering left ~0.5" of blank paper above the printed
+    # content (half of the 1" slack between an 11" sheet and a 10" strip),
+    # which read as an oversized top margin on the cut flag. Any leftover
+    # slack now falls at the bottom, where it doesn't affect the flag's
+    # visible top edge; the only top margin left is pad_top (~0.2").
+    # For miniature, strips fill the full page so no offset is needed.
+    _std_y0 = max(page_h - strip_h, 0.0)
+
+    # The verso (barcode) page is a separate PDF page that gets physically
+    # flipped onto the back of the same sheet (short-edge duplex), which is
+    # equivalent to a 180° rotation of the whole page. For the barcode group
+    # to land in the same physical strip region as the front-side text —
+    # rather than sliding down by whatever offset _std_y0 has — its PDF
+    # position has to be mirrored through the page centre:
+    # verso_y0 = page_h - _std_y0 - strip_h.
+    # When _std_y0 was the centered value this mirrored value equalled
+    # itself, which is why one shared offset used to work for both sides.
+    _verso_y0 = max(page_h - _std_y0 - strip_h, 0.0)
 
     # Internal padding / spacing (+ ~10%)
     pad_x = 0.22 * inch
@@ -406,31 +580,20 @@ def make_pdf(
     pad_bottom = 0.198 * inch
     section_gap = 0.154 * inch
 
-    global_font_size = choose_global_font_size(
-        rows=rows,
-        page_w=page_w,
-        page_h=page_h,
-        strip_w=strip_w,
-        strip_h=strip_h,
-        pad_x=pad_x,
-        pad_top=pad_top,
-        pad_bottom=pad_bottom,
-        section_gap=section_gap,
-        max_middle_lines=max_middle_lines,
-        font_name=font_name,
-        start_size=12.0,
-        min_size=6.0,
-        step=0.25,
-    )
+    # Font size is fixed rather than auto-shrunk per batch — a batch with a
+    # few long titles used to pull the whole page down to a smaller size,
+    # so strips from different print runs never matched. Any row whose
+    # content doesn't fit at this size just wraps onto more lines (and, as
+    # a last resort, truncates with "…") instead of changing the font.
+    # Miniature strips are much smaller (5x2 per sheet instead of 4x1), so
+    # they default to a smaller fixed size unless one is explicitly given.
+    if font_size is None:
+        font_size = 8.0 if miniature else 11.0
+    global_font_size = font_size
 
     text_width = strip_w - 2 * pad_x
     line_gap = global_font_size + 1.0
-
     total_text_area = strip_h - pad_top - pad_bottom
-    reserved = (2 * global_font_size) + (2 * section_gap)
-    middle_height = total_text_area - reserved
-    max_lines_by_height = int(middle_height // line_gap)
-    allowed_middle_lines = max(1, min(max_middle_lines, max_lines_by_height))
 
     strips_per_sheet = _cols * _rows
 
@@ -462,22 +625,77 @@ def make_pdf(
             y = y_start
             left = x + pad_x
 
-            location   = _safe(row.location or "").upper()
-            middle     = _safe(" - ".join([p for p in [row.author, row.short_title] if p]))
-            call_number = _safe(row.call_number or "")
+            # Location, with an optional room/drawer note appended, e.g.
+            # "POSNER-FLT - RM. 112 (21)". Most rows have no room note (only
+            # vault/off-site items get one), so this usually stays a single
+            # short line; wrap_text lets it spill to a second line for the
+            # rare long ones instead of running off the edge of the strip.
+            location_text = row.location or ""
+            if row.room:
+                location_text = f"{location_text} - {row.room}" if location_text else row.room
+            location_text = _safe(location_text).upper()
+
+            # The title line is "Author - Short Title -- Contents Note".
+            # Author (and the "-" after it) render in the regular weight;
+            # everything from the short title onward renders in italic.
+            author_part = _safe(row.author or "")
+            rest_text = row.short_title or ""
+            if row.contents_title:
+                rest_text = f"{rest_text} -- {row.contents_title}" if rest_text else row.contents_title
+            rest_text = _safe(rest_text)
+
+            if author_part and rest_text:
+                middle = f"{author_part} - {rest_text}"
+                regular_word_count = len(author_part.split()) + 1  # + the "-"
+            elif author_part:
+                middle = author_part
+                regular_word_count = len(author_part.split())
+            else:
+                middle = rest_text
+                regular_word_count = 0
+
+            # Call number is split onto one line per whitespace-separated
+            # component, matching how LC call numbers are conventionally
+            # broken across lines on a spine label — e.g. "DT46 .F8 1809B"
+            # becomes "DT46" / ".F8" / "1809B" instead of one long line.
+            call_number_lines = _safe(row.call_number or "").split() or [""]
 
             c.setFont(font_name, global_font_size)
+
+            # Location almost always fits on one line; wrap_text only
+            # breaks it onto a second when a room/drawer note makes it long.
+            location_lines = wrap_text(
+                c, location_text, font_name, global_font_size, text_width, 2
+            ) or [""]
+
+            # How much vertical room is left for the wrappable title block
+            # depends on this row's own location/call-number line counts
+            # and whether a volume/copy line follows, so it's per row.
+            trailing_lines = len(call_number_lines)
+            if row.volume:
+                trailing_lines += 1
+            if row.copy_number:
+                trailing_lines += 2  # blank line + text, see below
+            reserved = (len(location_lines) * line_gap) + section_gap + (trailing_lines * line_gap) + section_gap
+            middle_height = total_text_area - reserved
+            max_lines_by_height = max(1, int(middle_height // line_gap))
+            allowed_middle_lines = max(1, min(max_middle_lines, max_lines_by_height))
 
             # Compact text block at top of strip
             current_y = y + strip_h - pad_top - global_font_size
 
-            # Location
-            c.drawString(left, current_y, location)
+            # Location — one line, or two when a room/drawer note is present
+            for i, loc_line in enumerate(location_lines):
+                if i > 0:
+                    current_y -= line_gap
+                c.drawString(left, current_y, loc_line)
 
             # Gap before middle block
             current_y -= (global_font_size + section_gap)
 
-            # Middle block
+            # Middle block. Wrapping is measured using the regular font —
+            # italic glyphs in a matched family are close enough in width
+            # that this doesn't meaningfully affect where lines break.
             middle_lines = wrap_text(
                 c,
                 middle,
@@ -487,15 +705,26 @@ def make_pdf(
                 allowed_middle_lines,
             )
 
+            word_cursor = 0
             for line in middle_lines:
-                c.drawString(left, current_y, line)
+                cx = left
+                for word in line.split():
+                    word_font = font_name if word_cursor < regular_word_count else italic_font_name
+                    c.setFont(word_font, global_font_size)
+                    c.drawString(cx, current_y, word)
+                    cx += string_width(c, word + " ", word_font, global_font_size)
+                    word_cursor += 1
                 current_y -= line_gap
+            c.setFont(font_name, global_font_size)
 
             # Gap before call number
             current_y -= section_gap
 
-            # Call number directly below title block
-            c.drawString(left, current_y, call_number)
+            # Call number — one line per component
+            for i, cn_line in enumerate(call_number_lines):
+                if i > 0:
+                    current_y -= line_gap
+                c.drawString(left, current_y, cn_line)
 
             # Volume — only rendered when present
             if row.volume:
@@ -538,6 +767,9 @@ def make_pdf(
                     bar_width = round(bar_width - 0.05, 3)
                 bar_width = max(bar_width, 0.5)
 
+                mini_label_gap = 2.0
+                mini_label_font_size = fit_font_size(c, LIBRARY_LABEL, LABEL_FONT, max_bc_width)
+
                 for col, strip_y0, row in page_strips:
                     if not row.barcode:
                         continue
@@ -546,12 +778,18 @@ def make_pdf(
                     bc = Code128(row.barcode, barWidth=bar_width, barHeight=bc_height,
                                  humanReadable=True, fontSize=5)
                     x_strip = col * strip_w
-                    bc_x = x_strip + (strip_w - bc.width) / 2
                     bc_y = verso_y0 + 0.198 * inch
+
+                    group_height = bc_height + mini_label_gap + mini_label_font_size
+                    cx = x_strip + strip_w / 2
+                    cy = bc_y + group_height / 2
+
                     c.saveState()
-                    c.translate(bc_x + bc.width / 2, bc_y + bc.height / 2)
+                    c.translate(cx, cy)
                     c.rotate(180)
-                    bc.drawOn(c, -bc.width / 2, -bc.height / 2)
+                    bc.drawOn(c, -bc.width / 2, -group_height / 2)
+                    c.setFont(LABEL_FONT, mini_label_font_size)
+                    c.drawCentredString(0, -group_height / 2 + bc_height + mini_label_gap, LIBRARY_LABEL)
                     c.restoreState()
 
                 c.showPage()
@@ -565,7 +803,7 @@ def make_pdf(
                     page_h=page_h,
                     strip_w=strip_w,
                     strip_h=strip_h,
-                    y0=_std_y0,
+                    y0=_verso_y0,
                     show_trim_marks=show_trim_marks,
                 )
                 c.showPage()
@@ -582,11 +820,23 @@ def main() -> None:
     ap.add_argument("--strips-per-page", type=int, default=4, help="Number of strips per page (default: 4)")
     ap.add_argument("--with-barcodes", action="store_true",
                     help="Add a barcode verso page after each strip page (requires 'barcode' column in CSV)")
+    ap.add_argument("--font-size", type=float, default=None,
+                    help="Fixed font size in points, same across every strip in every batch (default: 11.0)")
+    ap.add_argument("--font-file", type=Path, default=None,
+                    help=(
+                        "Path to a custom .ttf/.otf font to use instead of Helvetica. "
+                        "If omitted, auto-uses whatever single font file is in the "
+                        f"'{FONTS_DIR.name}/' folder next to this script, if any."
+                    ))
+    ap.add_argument("--font-name", type=str, default=None,
+                    help="Name to register --font-file under (default: the file's name).")
     args = ap.parse_args()
 
     rows = read_csv(args.csv)
     if not rows:
         raise SystemExit("No rows found in CSV.")
+
+    font_name = register_font(args.font_file, args.font_name) if args.font_file else None
 
     make_pdf(
         rows=rows,
@@ -594,6 +844,8 @@ def main() -> None:
         strips_per_page=args.strips_per_page,
         show_trim_marks=not args.no_trim_marks,
         with_barcodes=args.with_barcodes,
+        font_size=args.font_size,
+        font_name=font_name,
     )
     print(f"Wrote: {args.out.resolve()}")
 

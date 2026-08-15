@@ -47,6 +47,7 @@ import string
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Optional
 
@@ -62,11 +63,15 @@ except ImportError:
 
 BASE_URL = "https://api-na.hosted.exlibrisgroup.com"
 API_PATH = "/almaws/v1/items"
+BIB_API_PATH = "/almaws/v1/bibs"
 
 # ExLibris enforces a rate limit; 0.1 s between calls keeps well under it.
 REQUEST_DELAY_SECONDS = 0.1
 
-CSV_HEADERS = ["author", "short_title", "location", "call_number", "volume", "copy_number", "barcode"]
+CSV_HEADERS = [
+    "author", "short_title", "location", "call_number",
+    "volume", "copy_number", "barcode", "contents_title",
+]
 
 # ── Generated-barcode settings ─────────────────────────────────────────────────
 # Prefix for app-generated barcodes.  Chosen to be structurally distinct from
@@ -117,7 +122,40 @@ def shorten_title(title: str, max_words: int = 5) -> str:
     # Step 4 — cap word count
     words = words[:max_words]
 
-    return string.capwords(" ".join(words))
+    return _title_case(" ".join(words))
+
+
+# Words that stay lowercase in title case except at the start or end of the title.
+_LOWERCASE_WORDS = {
+    "a", "an", "the",                        # articles
+    "and", "but", "or", "nor",               # coordinating conjunctions
+    "for", "so", "yet",
+    "at", "by", "in", "of", "on", "to",     # prepositions
+    "up", "as", "is", "it", "via",
+    "from", "with", "into", "onto",
+    "over", "past", "than", "till",
+    "through", "upon", "within",
+}
+
+
+def _title_case(text: str) -> str:
+    """
+    Proper title case: capitalize major words, lowercase minor words
+    (articles, short prepositions, coordinating conjunctions) unless
+    they appear as the first or last word.
+    """
+    words = string.capwords(text).split()
+    if not words:
+        return text
+    result = []
+    for i, word in enumerate(words):
+        if i == 0 or i == len(words) - 1:
+            result.append(word.capitalize())
+        elif word.lower() in _LOWERCASE_WORDS:
+            result.append(word.lower())
+        else:
+            result.append(word)
+    return " ".join(result)
 
 
 # ── Author formatting ─────────────────────────────────────────────────────────
@@ -368,6 +406,122 @@ def update_item_barcode(
     return None
 
 
+# ── 505 contents note lookup ─────────────────────────────────────────────────
+
+def _localname(tag: str) -> str:
+    """Strip any XML namespace prefix (e.g. '{http://...}datafield' -> 'datafield')."""
+    return tag.rsplit("}", 1)[-1]
+
+
+def extract_volume_number(text: str) -> Optional[str]:
+    """Pull the first run of digits out of a volume designation.
+
+    Handles item enumeration_a values ('1', 'v.1') and 505 $$g text
+    ('Vol. 1.') the same way, so the two can be matched against each other.
+    """
+    if not text:
+        return None
+    m = re.search(r"\d+", text)
+    return m.group(0) if m else None
+
+
+def fetch_bib_record(mms_id: str, api_key: str, base_url: str = BASE_URL) -> Optional[ET.Element]:
+    """
+    Fetch the full bib record (MARC) for *mms_id* and return the parsed XML
+    root element, or None on any recoverable failure.
+
+    Requested as application/xml rather than JSON — Alma's JSON bib response
+    embeds the MARC record as a literal XML string (the field is typed as
+    xsd:any), so asking for XML directly avoids an extra unwrap-and-reparse
+    step.
+    """
+    url = base_url.rstrip("/") + f"{BIB_API_PATH}/{mms_id}"
+    headers = {
+        "Authorization": f"apikey {api_key}",
+        "Accept": "application/xml",
+    }
+
+    for attempt in range(1, 4):
+        try:
+            resp = requests.get(url, headers=headers, timeout=20)
+        except requests.Timeout:
+            if attempt == 3:
+                print(f"    Bib fetch timed out for {mms_id} — contents note skipped.", file=sys.stderr)
+                return None
+            time.sleep(2 ** attempt)
+            continue
+        except requests.RequestException as exc:
+            print(f"    Network error fetching bib {mms_id}: {exc}", file=sys.stderr)
+            return None
+
+        if resp.status_code == 200:
+            try:
+                return ET.fromstring(resp.content)
+            except ET.ParseError as exc:
+                print(f"    Could not parse bib XML for {mms_id}: {exc}", file=sys.stderr)
+                return None
+
+        if resp.status_code == 401:
+            sys.exit(
+                "\nFATAL: Alma returned HTTP 401 Unauthorized on bib fetch.\n"
+                "Check that your API key has Read access to the Bibs API.\n"
+            )
+
+        if resp.status_code == 429:
+            wait = int(resp.headers.get("Retry-After", 5))
+            print(f"    Rate-limited on bib fetch — waiting {wait}s …", file=sys.stderr)
+            time.sleep(wait)
+            continue
+
+        print(
+            f"    Unexpected HTTP {resp.status_code} fetching bib {mms_id}: {resp.text[:120]}",
+            file=sys.stderr,
+        )
+        return None
+
+    return None
+
+
+def parse_505_contents(root: ET.Element) -> dict[str, str]:
+    """
+    Parse every 505 (Formatted Contents Note) datafield into a
+    {volume_number: title_text} map, keyed by the digits pulled out of each
+    $$g subfield.
+
+    A single 505 may hold many repeated $$g/$$t pairs (one per volume); this
+    walks subfields in document order, starting a new group at each $$g and
+    collecting the $$t values that follow it, until the next $$g.
+    """
+    contents: dict[str, str] = {}
+    if root is None:
+        return contents
+
+    for datafield in root.iter():
+        if _localname(datafield.tag) != "datafield" or datafield.get("tag") != "505":
+            continue
+
+        current_vol: Optional[str] = None
+        current_titles: list[str] = []
+
+        for sub in datafield:
+            if _localname(sub.tag) != "subfield":
+                continue
+            code = sub.get("code")
+            text = (sub.text or "").strip().strip(" -")
+            if code == "g":
+                if current_vol and current_titles:
+                    contents[current_vol] = "; ".join(current_titles)
+                current_vol = extract_volume_number(text)
+                current_titles = []
+            elif code == "t" and text:
+                current_titles.append(text)
+
+        if current_vol and current_titles:
+            contents[current_vol] = "; ".join(current_titles)
+
+    return contents
+
+
 def extract_row(item: dict) -> dict:
     """
     Pull the CSV fields out of an Alma item response object.
@@ -426,8 +580,9 @@ def extract_row(item: dict) -> dict:
     # Bare numerics get a "COPY NO. " prefix at print time; values that
     # already contain letters (e.g. "Copy 2", "c.1A") pass through.
     copy_number = (holding.get("copy_id") or "").strip()
-    if copy_number and copy_number.isdigit():
-        copy_number = f"COPY NO. {copy_number}"
+    if copy_number.isdigit():
+        n = int(copy_number)
+        copy_number = f"COPY NO. {n}" if n > 1 else ""
 
     return {
         "author":      author,
@@ -524,6 +679,15 @@ def main() -> None:
         metavar="N",
         help="Strips per page passed to make_callnumber_strips.py (default: 4).",
     )
+    ap.add_argument(
+        "--no-contents-note",
+        action="store_true",
+        help=(
+            "Skip fetching each bib's 505 contents note. Saves one extra API "
+            "call per distinct title; use for barcodes that aren't part of a "
+            "multi-volume set."
+        ),
+    )
 
     args = ap.parse_args()
 
@@ -557,6 +721,9 @@ def main() -> None:
 
     rows: list[dict] = []
     skipped = 0
+    # Cache 505-derived {volume_number: title} maps per mms_id so a
+    # multi-volume set's bib record is only fetched once, not once per item.
+    bib_contents_cache: dict[str, dict[str, str]] = {}
 
     for idx, barcode in enumerate(barcodes, start=1):
         print(f"  [{idx:>3}/{len(barcodes)}]  {barcode}", end="  →  ", flush=True)
@@ -576,6 +743,19 @@ def main() -> None:
             max_words=args.max_title_words,
         )
 
+        # Match this item's volume against the bib's 505 contents note, if any.
+        row["contents_title"] = ""
+        if not args.no_contents_note:
+            mms_id = item.get("bib_data", {}).get("mms_id", "")
+            raw_enum = item.get("item_data", {}).get("enumeration_a", "").strip()
+            vol_num = extract_volume_number(raw_enum)
+            if mms_id and vol_num:
+                if mms_id not in bib_contents_cache:
+                    bib_root = fetch_bib_record(mms_id, args.api_key)
+                    bib_contents_cache[mms_id] = parse_505_contents(bib_root)
+                    time.sleep(REQUEST_DELAY_SECONDS)
+                row["contents_title"] = bib_contents_cache[mms_id].get(vol_num, "")
+
         if not row["call_number"]:
             print("SKIPPED  (no call number in record)")
             skipped += 1
@@ -584,7 +764,8 @@ def main() -> None:
 
         row["barcode"] = barcode
         rows.append(row)
-        print(f"{row['short_title']!r}  [{row['location']}]  {row['call_number']}")
+        note_flag = "  [505 matched]" if row["contents_title"] else ""
+        print(f"{row['short_title']!r}  [{row['location']}]  {row['call_number']}{note_flag}")
         time.sleep(REQUEST_DELAY_SECONDS)
 
     print(

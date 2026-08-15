@@ -1,3 +1,5 @@
 flask
 requests
 reportlab
+fonttools
+cu2qu

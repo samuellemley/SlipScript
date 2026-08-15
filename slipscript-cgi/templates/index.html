@@ -297,6 +297,14 @@
           <option value="new">generate new barcode</option>
         </select>
       </div>
+      <div class="key-row" style="margin-bottom:0.75rem;">
+        <label style="color:var(--muted);white-space:nowrap;">strip prefix =</label>
+        <input type="text" id="scanPrefix" placeholder="e.g. A" autocomplete="off"
+               style="width:70px;font-family:var(--mono);font-size:13px;border:1px solid var(--border);padding:0.4rem 0.6rem;background:var(--bg);" />
+        <label style="color:var(--muted);white-space:nowrap;margin-left:1rem;">strip suffix =</label>
+        <input type="text" id="scanSuffix" placeholder="e.g. B" autocomplete="off"
+               style="width:70px;font-family:var(--mono);font-size:13px;border:1px solid var(--border);padding:0.4rem 0.6rem;background:var(--bg);" />
+      </div>
       <div class="scan-row">
         <input
           type="text"
@@ -305,7 +313,13 @@
           autocomplete="off"
           autofocus
         />
+        <button class="btn btn-ghost" onclick="toggleBulk()">bulk</button>
         <button class="btn btn-ghost" onclick="clearAll()">clear</button>
+      </div>
+      <div id="bulkWrap" class="hidden" style="margin-top:0.5rem;">
+        <textarea id="bulkInput" rows="5" placeholder="paste one barcode per line"
+                  style="width:100%;font-family:var(--mono);font-size:12px;border:1px solid var(--border);padding:0.5rem 0.65rem;background:var(--bg);resize:vertical;"></textarea>
+        <button class="btn btn-ghost" style="margin-top:0.35rem;" onclick="addBulk()">add all</button>
       </div>
       <div id="barcodeList"></div>
     </div>
@@ -335,6 +349,7 @@
               <th>call_number</th>
               <th>volume</th>
               <th>copy_number</th>
+              <th>contents_title</th>
               <th>barcode</th>
               <th></th>
             </tr>
@@ -358,6 +373,15 @@
           <label for="withBarcodes">barcode verso (short-edge duplex)</label>
         </div>
         <div class="opt">
+          <input type="checkbox" id="miniature" onchange="onMiniatureChange()" />
+          <label for="miniature">miniature book (10 per sheet, 2 × 5)</label>
+        </div>
+        <div class="opt" id="locationOverrideOpt">
+          <label for="locationOverride">location override =</label>
+          <input type="text" id="locationOverride" placeholder="leave blank to use Alma value"
+                 style="font-family:var(--mono);font-size:13px;border:1px solid var(--border);padding:0.25rem 0.35rem;background:var(--bg);width:200px;" />
+        </div>
+        <div class="opt" id="stripsPerPageOpt">
           <label for="stripsPerPage">strips_per_page =</label>
           <input type="number" id="stripsPerPage" value="4" min="1" max="8" />
         </div>
@@ -381,7 +405,7 @@
   // ── Init ─────────────────────────────────────────────────────────────────────
   (async function init() {
     try {
-      const res  = await fetch('/api/config');
+      const res  = await fetch('api/config');
       const data = await res.json();
       if (data.api_key_configured) {
         document.getElementById('keyConfiguredMsg').classList.remove('hidden');
@@ -403,7 +427,7 @@
     flash('inspectMsg', '', 'ok');
 
     try {
-      const res  = await fetch('/api/inspect', {
+      const res  = await fetch('api/inspect', {
         method:  'POST',
         headers: {'Content-Type': 'application/json'},
         body:    JSON.stringify({
@@ -444,12 +468,44 @@
     if (e.key === 'Enter') saveKey();
   });
 
+  // ── Bulk import ───────────────────────────────────────────────────────────────
+  function toggleBulk() {
+    document.getElementById('bulkWrap').classList.toggle('hidden');
+    if (!document.getElementById('bulkWrap').classList.contains('hidden')) {
+      document.getElementById('bulkInput').focus();
+    }
+  }
+
+  function addBulk() {
+    const prefix = document.getElementById('scanPrefix').value;
+    const suffix = document.getElementById('scanSuffix').value;
+    const lines  = document.getElementById('bulkInput').value
+      .split(/[\n,]+/)
+      .map(s => s.trim())
+      .filter(Boolean);
+
+    let added = 0;
+    for (let val of lines) {
+      if (prefix && val.startsWith(prefix)) val = val.slice(prefix.length);
+      if (suffix && val.endsWith(suffix))   val = val.slice(0, -suffix.length);
+      if (val && !barcodes.includes(val)) { barcodes.push(val); added++; }
+    }
+
+    document.getElementById('bulkInput').value = '';
+    document.getElementById('bulkWrap').classList.add('hidden');
+    renderChips();
+  }
+
   // ── Barcode input ─────────────────────────────────────────────────────────────
   document.getElementById('barcodeInput').addEventListener('keydown', function(e) {
     if (e.key !== 'Enter') return;
     e.preventDefault();
-    const val = this.value.trim();
+    let val = this.value.trim();
     if (!val) return;
+    const prefix = document.getElementById('scanPrefix').value;
+    const suffix = document.getElementById('scanSuffix').value;
+    if (prefix && val.startsWith(prefix)) val = val.slice(prefix.length);
+    if (suffix && val.endsWith(suffix))   val = val.slice(0, -suffix.length);
     if (barcodes.includes(val)) {
       this.value = '';
       return;  // silent dedup
@@ -502,7 +558,7 @@
     document.getElementById('fetchMsg').innerHTML = '';
 
     try {
-      const res  = await fetch('/api/fetch', {
+      const res  = await fetch('api/fetch', {
         method:  'POST',
         headers: {'Content-Type': 'application/json'},
         body:    JSON.stringify({
@@ -546,13 +602,14 @@
           <td class="editable"><input value="${esc(r.call_number)}" data-f="call_number" /></td>
           <td class="editable"><input value="${esc(r.volume || '')}" data-f="volume"     /></td>
           <td class="editable"><input value="${esc(r.copy_number || '')}" data-f="copy_number" /></td>
+          <td class="editable"><input value="${esc(r.contents_title || '')}" data-f="contents_title" /></td>
           <td class="mono">${esc(r.barcode)}</td>
           <td><button class="row-del" onclick="this.closest('tr').remove()" title="Remove">✕</button></td>
         </tr>
       `).join('') +
       errors.map(e => `
         <tr class="err-row">
-          <td colspan="7">⚠ ${esc(e.barcode)} — ${esc(e.error)}</td>
+          <td colspan="8">⚠ ${esc(e.barcode)} — ${esc(e.error)}</td>
         </tr>
       `).join('');
 
@@ -568,12 +625,30 @@
     });
   }
 
+  // ── Miniature toggle ──────────────────────────────────────────────────────────
+  function onMiniatureChange() {
+    const mini     = document.getElementById('miniature').checked;
+    const opt      = document.getElementById('stripsPerPageOpt');
+    const locField = document.getElementById('locationOverride');
+    opt.style.opacity       = mini ? '0.35' : '1';
+    opt.style.pointerEvents = mini ? 'none' : '';
+    // Auto-fill POSNER-MiniBooks when switching to miniature; clear when switching back
+    // (only if the field is empty or still holds the default, to avoid clobbering manual edits)
+    if (mini && !locField.value) locField.value = 'POSNER-MiniBooks';
+    if (!mini && locField.value === 'POSNER-MiniBooks') locField.value = '';
+  }
+
   // ── Generate PDF ──────────────────────────────────────────────────────────────
   async function generatePDF() {
-    const rows = getRows();
+    let rows = getRows();
     if (!rows.length) {
       flash('genMsg', 'No rows to generate — look up some barcodes first.', 'err');
       return;
+    }
+
+    const locationOverride = document.getElementById('locationOverride').value.trim();
+    if (locationOverride) {
+      rows = rows.map(r => ({ ...r, location: locationOverride }));
     }
 
     const btn = document.getElementById('genBtn');
@@ -581,13 +656,14 @@
     document.getElementById('genMsg').innerHTML = '';
 
     try {
-      const res = await fetch('/api/generate', {
+      const res = await fetch('api/generate', {
         method:  'POST',
         headers: {'Content-Type': 'application/json'},
         body:    JSON.stringify({
           rows,
           with_barcodes:   document.getElementById('withBarcodes').checked,
           strips_per_page: parseInt(document.getElementById('stripsPerPage').value) || 4,
+          miniature:       document.getElementById('miniature').checked,
         }),
       });
 

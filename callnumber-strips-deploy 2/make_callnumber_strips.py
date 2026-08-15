@@ -37,6 +37,28 @@ from reportlab.lib.units import inch
 from reportlab.pdfgen import canvas
 
 
+LIBRARY_LABEL = "Carnegie Mellon University Libraries"
+LABEL_FONT = "Courier"  # monospace ("monotype") built-in PDF font
+
+
+def fit_font_size(
+    c: canvas.Canvas,
+    text: str,
+    font_name: str,
+    max_width: float,
+    start_size: float = 6.0,
+    min_size: float = 3.0,
+    step: float = 0.25,
+) -> float:
+    """Return the largest font size (down to min_size) at which text fits max_width."""
+    size = start_size
+    while size > min_size:
+        if c.stringWidth(text, font_name, size) <= max_width:
+            return size
+        size -= step
+    return min_size
+
+
 def _safe(text: str) -> str:
     """Normalize to ASCII so ReportLab's built-in fonts can render the text.
 
@@ -57,6 +79,7 @@ class Row:
     volume: str = ""
     copy_number: str = ""
     barcode: str = ""
+    contents_title: str = ""
 
 
 def to_printable_ascii(s: str) -> str:
@@ -87,6 +110,7 @@ def read_csv(path: Path) -> List[Row]:
         has_barcode_col = "barcode" in header_map
         has_volume_col  = "volume" in header_map
         has_copy_col    = "copy_number" in header_map
+        has_contents_col = "contents_title" in header_map
 
         for i, r in enumerate(reader, start=2):
             author = to_printable_ascii((r.get(header_map["author"]) or "").strip())
@@ -96,6 +120,10 @@ def read_csv(path: Path) -> List[Row]:
             volume  = to_printable_ascii((r.get(header_map["volume"]) or "").strip()) if has_volume_col else ""
             copy_number = to_printable_ascii((r.get(header_map["copy_number"]) or "").strip()) if has_copy_col else ""
             barcode = (r.get(header_map["barcode"]) or "").strip() if has_barcode_col else ""
+            contents_title = (
+                to_printable_ascii((r.get(header_map["contents_title"]) or "").strip())
+                if has_contents_col else ""
+            )
 
             if not (author or short_title or location or call_number):
                 continue
@@ -111,6 +139,7 @@ def read_csv(path: Path) -> List[Row]:
                     volume=volume,
                     copy_number=copy_number,
                     barcode=barcode,
+                    contents_title=contents_title,
                 )
             )
     return rows
@@ -180,6 +209,8 @@ def fits_row(
     location = (row.location or "").upper()
     call_number = row.call_number or ""
     middle = " - ".join([p for p in [row.author, row.short_title] if p])
+    if row.contents_title:
+        middle = f"{middle} -- {row.contents_title}" if middle else row.contents_title
 
     if string_width(c, location, font_name, font_size) > text_width:
         return False
@@ -258,19 +289,32 @@ def draw_trim_marks(
     page_h: float,
     strips_per_page: int,
     mark_len: float = 0.18 * inch,
+    mini_rows: int = 1,
 ) -> None:
     """
-    Draw trim marks only at the top and bottom edges of the sheet,
-    marking the vertical cut lines between strips.
+    Draw trim marks at the sheet edges marking cut lines between strips.
+
+    For standard layout (mini_rows=1): marks at top/bottom for vertical cuts only.
+    For miniature layout (mini_rows=2): also draws marks at left/right for the
+    horizontal mid-page cut.
     """
     strip_w = page_w / strips_per_page
     c.saveState()
     c.setLineWidth(0.5)
 
+    # Vertical cut marks (top and bottom edges)
     for i in range(1, strips_per_page):
         x = i * strip_w
         c.line(x, 0, x, mark_len)
         c.line(x, page_h - mark_len, x, page_h)
+
+    # Horizontal cut marks (left and right edges) — miniature only
+    if mini_rows > 1:
+        strip_h_row = page_h / mini_rows
+        for j in range(1, mini_rows):
+            y = j * strip_h_row
+            c.line(0, y, mark_len, y)
+            c.line(page_w - mark_len, y, page_w, y)
 
     c.restoreState()
 
@@ -326,6 +370,9 @@ def draw_barcode_verso_page(
         bar_width = round(bar_width - 0.05, 3)
     bar_width = max(bar_width, 0.5)  # never go below 0.5 pt
 
+    label_gap = 3.0  # pts between label and barcode
+    label_font_size = fit_font_size(c, LIBRARY_LABEL, LABEL_FONT, max_bc_width)
+
     for col, row in enumerate(page_rows):
         if not row.barcode:
             continue
@@ -339,18 +386,24 @@ def draw_barcode_verso_page(
         )
 
         x_strip = col * strip_w
-        # Center horizontally in the strip
-        bc_x = x_strip + (strip_w - bc.width) / 2
         # Place at the bottom of the PDF strip — after short-edge flip this
         # becomes the top of the physical strip
         bc_y = y0 + (0.198 * inch)
 
-        # Rotate 180° around the barcode's own centre so it reads correctly
-        # after the short-edge (top-to-bottom) flip
+        group_height = bc_height + label_gap + label_font_size
+        cx = x_strip + strip_w / 2
+        cy = bc_y + group_height / 2
+
+        # Rotate 180° around the group's centre so both the label and the
+        # barcode read correctly after the short-edge (top-to-bottom) flip.
+        # Drawn in natural (unrotated) order — label above barcode — so that
+        # after the flip the label still appears above the barcode.
         c.saveState()
-        c.translate(bc_x + bc.width / 2, bc_y + bc.height / 2)
+        c.translate(cx, cy)
         c.rotate(180)
-        bc.drawOn(c, -bc.width / 2, -bc.height / 2)
+        bc.drawOn(c, -bc.width / 2, -group_height / 2)
+        c.setFont(LABEL_FONT, label_font_size)
+        c.drawCentredString(0, -group_height / 2 + bc_height + label_gap, LIBRARY_LABEL)
         c.restoreState()
 
 
@@ -363,19 +416,45 @@ def make_pdf(
     font_name: str = "Helvetica",
     max_middle_lines: int = 8,
     with_barcodes: bool = False,
+    miniature: bool = False,
 ) -> None:
     page_w, page_h = letter  # 8.5 x 11 portrait
     c = canvas.Canvas(str(out_path), pagesize=(page_w, page_h))
 
-    # Maximize sheet usage: full page width divided evenly into strips
-    strip_w = page_w / strips_per_page
-    strip_h = strip_height_in * inch
+    if miniature:
+        # 5 columns × 2 rows = 10 strips per sheet
+        _cols = 5
+        _rows = 2
+        strip_w = page_w / _cols
+        strip_h = page_h / _rows
+    else:
+        _cols = strips_per_page
+        _rows = 1
+        strip_w = page_w / strips_per_page
+        strip_h = strip_height_in * inch
 
     if strip_h > page_h + 0.01:
         raise ValueError("Strip height exceeds page height.")
 
-    # Center the 10" label area vertically on the 11" sheet
-    y0 = (page_h - strip_h) / 2.0
+    # For standard layout, anchor the strip at the top of the sheet instead of
+    # centering it. Centering left ~0.5" of blank paper above the printed
+    # content (half of the 1" slack between an 11" sheet and a 10" strip),
+    # which read as an oversized top margin on the cut flag. Any leftover
+    # slack now falls at the bottom, where it doesn't affect the flag's
+    # visible top edge; the only top margin left is pad_top (~0.2").
+    # For miniature, strips fill the full page so no offset is needed.
+    _std_y0 = max(page_h - strip_h, 0.0)
+
+    # The verso (barcode) page is a separate PDF page that gets physically
+    # flipped onto the back of the same sheet (short-edge duplex), which is
+    # equivalent to a 180° rotation of the whole page. For the barcode group
+    # to land in the same physical strip region as the front-side text —
+    # rather than sliding down by whatever offset _std_y0 has — its PDF
+    # position has to be mirrored through the page centre:
+    # verso_y0 = page_h - _std_y0 - strip_h.
+    # When _std_y0 was the centered value this mirrored value equalled
+    # itself, which is why one shared offset used to work for both sides.
+    _verso_y0 = max(page_h - _std_y0 - strip_h, 0.0)
 
     # Internal padding / spacing (+ ~10%)
     pad_x = 0.22 * inch
@@ -409,27 +488,41 @@ def make_pdf(
     max_lines_by_height = int(middle_height // line_gap)
     allowed_middle_lines = max(1, min(max_middle_lines, max_lines_by_height))
 
+    strips_per_sheet = _cols * _rows
+
     idx = 0
     while idx < len(rows):
         if show_trim_marks:
-            draw_trim_marks(c, page_w, page_h, strips_per_page)
+            draw_trim_marks(c, page_w, page_h, _cols, mini_rows=_rows)
 
-        page_rows: List[Row] = []
+        # page_strips: list of (col, y_strip_bottom, row) for this sheet
+        page_strips: List[tuple] = []
 
-        for col in range(strips_per_page):
+        for strip_idx in range(strips_per_sheet):
             if idx >= len(rows):
                 break
 
+            col = strip_idx % _cols
+            visual_row = strip_idx // _cols  # 0 = top, 1 = bottom
+            if miniature:
+                # visual_row 0 (top) → higher y value in ReportLab coords
+                y_start = (_rows - 1 - visual_row) * strip_h
+            else:
+                y_start = _std_y0
+
             row = rows[idx]
             idx += 1
-            page_rows.append(row)
+            page_strips.append((col, y_start, row))
 
             x = col * strip_w
-            y = y0
+            y = y_start
             left = x + pad_x
 
             location   = _safe(row.location or "").upper()
-            middle     = _safe(" - ".join([p for p in [row.author, row.short_title] if p]))
+            middle     = " - ".join([p for p in [row.author, row.short_title] if p])
+            if row.contents_title:
+                middle = f"{middle} -- {row.contents_title}" if middle else row.contents_title
+            middle     = _safe(middle)
             call_number = _safe(row.call_number or "")
 
             c.setFont(font_name, global_font_size)
@@ -477,20 +570,73 @@ def make_pdf(
 
         c.showPage()
 
-        # Verso page: barcodes mirrored for long-edge double-sided printing
-        if with_barcodes and any(r.barcode for r in page_rows):
-            draw_barcode_verso_page(
-                c=c,
-                page_rows=page_rows,
-                strips_per_page=strips_per_page,
-                page_w=page_w,
-                page_h=page_h,
-                strip_w=strip_w,
-                strip_h=strip_h,
-                y0=y0,
-                show_trim_marks=show_trim_marks,
-            )
-            c.showPage()
+        # Verso page: barcodes for short-edge duplex printing
+        if with_barcodes and any(r.barcode for _, _, r in page_strips):
+            if miniature:
+                # Miniature verso: short-edge (top-to-bottom) flip swaps the two rows;
+                # columns stay in the same left-right order.
+                if show_trim_marks:
+                    draw_trim_marks(c, page_w, page_h, _cols, mini_rows=_rows)
+
+                bc_height = 0.35 * inch
+                margin_x  = 0.15 * inch
+                max_bc_width = strip_w - 2 * margin_x
+                bar_width = 1.0
+                for _ in range(20):
+                    fits = True
+                    for _, _, r in page_strips:
+                        if not r.barcode:
+                            continue
+                        probe = Code128(r.barcode, barWidth=bar_width,
+                                        barHeight=bc_height, humanReadable=False)
+                        if probe.width > max_bc_width:
+                            fits = False
+                            break
+                    if fits:
+                        break
+                    bar_width = round(bar_width - 0.05, 3)
+                bar_width = max(bar_width, 0.5)
+
+                mini_label_gap = 2.0
+                mini_label_font_size = fit_font_size(c, LIBRARY_LABEL, LABEL_FONT, max_bc_width)
+
+                for col, strip_y0, row in page_strips:
+                    if not row.barcode:
+                        continue
+                    # Swap rows: top-row strips land in bottom position after flip, vice versa
+                    verso_y0 = (_rows - 1) * strip_h - strip_y0
+                    bc = Code128(row.barcode, barWidth=bar_width, barHeight=bc_height,
+                                 humanReadable=True, fontSize=5)
+                    x_strip = col * strip_w
+                    bc_y = verso_y0 + 0.198 * inch
+
+                    group_height = bc_height + mini_label_gap + mini_label_font_size
+                    cx = x_strip + strip_w / 2
+                    cy = bc_y + group_height / 2
+
+                    c.saveState()
+                    c.translate(cx, cy)
+                    c.rotate(180)
+                    bc.drawOn(c, -bc.width / 2, -group_height / 2)
+                    c.setFont(LABEL_FONT, mini_label_font_size)
+                    c.drawCentredString(0, -group_height / 2 + bc_height + mini_label_gap, LIBRARY_LABEL)
+                    c.restoreState()
+
+                c.showPage()
+            else:
+                page_rows = [r for _, _, r in page_strips]
+                draw_barcode_verso_page(
+                    c=c,
+                    page_rows=page_rows,
+                    strips_per_page=strips_per_page,
+                    page_w=page_w,
+                    page_h=page_h,
+                    strip_w=strip_w,
+                    strip_h=strip_h,
+                    y0=_verso_y0,
+                    show_trim_marks=show_trim_marks,
+                )
+                c.showPage()
 
     c.save()
     print(f"Using global font size: {global_font_size} pt")
