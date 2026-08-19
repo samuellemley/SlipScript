@@ -54,6 +54,7 @@ books.csv
 
 # ── Build / deploy artifacts (reproducible from source) ───────────────────────
 callnumber-strips-deploy/
+callnumber-strips-deploy 2/
 callnumber-strips-deploy.zip
 slipscript-cgi.zip
 slipscript-cgi 2/

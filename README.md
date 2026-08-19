@@ -7,6 +7,9 @@ A small Flask web app that turns a list of Alma item barcodes into a print-ready
 - Looks up item metadata (author, title, location, call number) in Alma by barcode via the Ex Libris REST API.
 - Generates a print-ready PDF of label strips formatted for standard library label stock, four strips per page.
 - Optionally mints fresh 14-digit Luhn-valid barcodes for items that have never been barcoded, **and writes the new barcode back to the Alma item record** so the catalog stays in sync with the printed label. If the write-back fails, the row is dropped from the PDF rather than printing a label that the catalog does not recognize.
+- Pulls MARC 505 contents notes to show volume-specific titles on multi-volume sets, and an item-level Internal Note 1 to show a shelving room/drawer note (e.g. vault, flat-file drawer) when present.
+- Supports an optional branded font (bundled separately, not committed to git — see `fonts/`), with the short title/contents note rendered in italic and the author in regular weight.
+- Has a miniature-book layout (10 strips per sheet) alongside the standard 4-per-sheet layout.
 
 ## Requirements
 
@@ -51,16 +54,18 @@ app.py                            # Flask web app
 fetch_callnumber_labels.py        # Alma API client + CLI entry point
 make_callnumber_strips.py         # PDF generator
 templates/index.html              # Browser UI
-passenger_wsgi.py                 # WSGI entry point for Passenger hosting
 requirements.txt                  # Python dependencies
-DEPLOY.md                         # Production deployment notes (IONOS / Passenger)
+DEPLOY.md                         # Production deployment notes (IONOS / CGI)
 .env.example                      # Template for required environment variables
 barcodes.example.txt              # Template for the CLI input file
+fonts/                            # Optional branded font files (not committed — see make_callnumber_strips.py)
+slipscript-cgi/                   # Production deploy bundle — CGI entry point, deploy.sh, and a synced copy
+                                   # of the files above; kept in sync with the canonical copies at the repo root
 ```
 
 ## Deployment
 
-For shared-hosting / production deployment notes — IONOS with Passenger and a `passenger_wsgi.py` entry point — see `DEPLOY.md`.
+Production runs on IONOS shared hosting via plain Python CGI (this plan doesn't support Passenger/mod_wsgi). See `DEPLOY.md` and `slipscript-cgi/deploy.sh` for the full workflow.
 
 ## Contributing
 
