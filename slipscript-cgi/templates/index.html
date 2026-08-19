@@ -346,6 +346,7 @@
               <th>author</th>
               <th>short_title</th>
               <th>location</th>
+              <th>room</th>
               <th>call_number</th>
               <th>volume</th>
               <th>copy_number</th>
@@ -599,6 +600,7 @@
           <td class="editable"><input value="${esc(r.author)}"      data-f="author"      /></td>
           <td class="editable"><input value="${esc(r.short_title)}" data-f="short_title" /></td>
           <td class="editable"><input value="${esc(r.location)}"    data-f="location"    /></td>
+          <td class="editable"><input value="${esc(r.room || '')}" data-f="room" /></td>
           <td class="editable"><input value="${esc(r.call_number)}" data-f="call_number" /></td>
           <td class="editable"><input value="${esc(r.volume || '')}" data-f="volume"     /></td>
           <td class="editable"><input value="${esc(r.copy_number || '')}" data-f="copy_number" /></td>
@@ -609,7 +611,7 @@
       `).join('') +
       errors.map(e => `
         <tr class="err-row">
-          <td colspan="8">⚠ ${esc(e.barcode)} — ${esc(e.error)}</td>
+          <td colspan="9">⚠ ${esc(e.barcode)} — ${esc(e.error)}</td>
         </tr>
       `).join('');
 

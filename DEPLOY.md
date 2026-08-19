@@ -1,112 +1,102 @@
-# Deployment — IONOS Shared Hosting (Python / Passenger)
+# Deployment — IONOS Shared Hosting (Python CGI)
 
-## What's in this folder
+This plan does **not** support mod_passenger — despite older versions of
+this doc saying otherwise. Any `PassengerEnabled`/`PassengerStartupFile`
+directive in `.htaccess` 500s the whole directory. Production runs via
+plain **Python CGI** instead, using the files in `slipscript-cgi/`.
+
+## What's in `slipscript-cgi/`
 
 | File | Purpose |
 |---|---|
+| `index.cgi` | CGI entry point — imports and runs the Flask app, logs any crash to `error.log` instead of showing a blank page |
 | `app.py` | Flask web application |
 | `fetch_callnumber_labels.py` | Alma API client |
 | `make_callnumber_strips.py` | PDF generator |
 | `templates/index.html` | Browser UI |
+| `fonts/` | Martina Plantijn `.otf` files (not committed to git — licensed) |
 | `requirements.txt` | Python dependencies |
-| `passenger_wsgi.py` | WSGI entry point (Passenger reads this) |
-| `.htaccess` | Tells Apache to route requests to Passenger |
-| `.env` *(you create this)* | Optional server-side secrets |
+| `.htaccess` | Routes all requests through `index.cgi`; denies direct access to `.env`/`.log`/etc. |
+| `deploy.sh` | One-command deploy (see below) |
+| `.env` *(you create this on the server, never commit it)* | Optional server-side Alma API key |
+
+This folder is kept in sync with the canonical files one level up
+(`app.py`, `make_callnumber_strips.py`, etc.) — always edit the canonical
+copies and re-sync into `slipscript-cgi/` before deploying, not the other
+way around.
 
 ---
 
-## Step 1 — Enable Python in the IONOS control panel
+## One-time server setup
 
-1. Log in to **IONOS Control Panel → Hosting → your package**
-2. Find **Python / App configuration** (sometimes under "Advanced" or "Settings")
-3. Enable **Python** and select Python **3.8** or higher
-4. Note your **document root** path — usually something like `/homepages/XX/dXXXXXXXXX/htdocs/`
-
----
-
-## Step 2 — Upload files via SFTP
-
-Connect to your IONOS server with your SFTP client (Cyberduck, FileZilla, etc.) and upload **all files in this folder** to your document root (or a subdirectory if you want the app at a path like `yourdomain.com/callnumbers/`).
-
-Make sure hidden files are visible in your SFTP client — `.htaccess` and `.env` start with a dot and are easy to miss.
-
-Upload this entire directory tree:
-
-```
-/                          ← your document root (or subdirectory)
-├── app.py
-├── fetch_callnumber_labels.py
-├── make_callnumber_strips.py
-├── passenger_wsgi.py
-├── .htaccess
-├── requirements.txt
-├── .env                   ← optional, see Step 4
-└── templates/
-    └── index.html
-```
+1. IONOS Control Panel → enable SSH + Python for the hosting package.
+2. SSH in and create the venv:
+   ```bash
+   ssh uXXXXXXXX@access.ionos.com
+   cd ~/samlemley.info/slipscript   # or wherever your docroot subpath is
+   python3 -m venv venv
+   venv/bin/pip install -r requirements.txt
+   chmod -R +rX venv
+   ```
+3. Upload `slipscript-cgi/`'s contents once (SFTP is fine for this one-time
+   bootstrap) so `deploy.sh` has something to sync against afterward.
+4. `chmod 755 index.cgi` (CGI scripts must be group+other executable, or
+   Apache 500s with a generic error page and no traceback — this exact
+   failure mode bit us on 2026-08-19).
+5. Optional: create `.env` on the server with `ALMA_API_KEY=...` so
+   catalogers don't need to enter a key in the browser.
 
 ---
 
-## Step 3 — Install Python dependencies via SSH
-
-IONOS includes SSH access on most plans.
+## Every deploy after that
 
 ```bash
-# Connect
-ssh uXXXXXXXX@access.ionos.com
-
-# Navigate to your app directory
-cd /homepages/XX/dXXXXXXXXX/htdocs/
-
-# Create a virtual environment (only needed once)
-python3 -m venv venv
-
-# Install dependencies
-venv/bin/pip install --upgrade pip
-venv/bin/pip install -r requirements.txt
+cd slipscript-cgi
+./deploy.sh
 ```
 
-The `passenger_wsgi.py` entry point automatically activates this `venv/` directory.
+Edit `SSH_HOST` in `deploy.sh` once before the first run. It:
+- `rsync`s the folder to the server, preserving permissions and deleting
+  stray files that shouldn't be there (old debug scripts, etc.)
+- re-runs `pip install -r requirements.txt` in case dependencies changed
+- re-asserts `chmod 755 index.cgi`
+- curls the live site afterward and tells you if it didn't come back 200
 
----
-
-## Step 4 — (Optional) Bake in a server-side API key
-
-If this app is only for your institution and you don't want users to enter an API key in the browser, create a `.env` file in the same directory:
-
-```
-ALMA_API_KEY=l8xxYOURKEYHERE
-ALMA_BASE_URL=https://api-na.hosted.exlibrisgroup.com
-```
-
-When these are set, the browser UI hides the key-entry panel and uses the server key automatically.
-
-**Do not commit or share the `.env` file.**
-
----
-
-## Step 5 — Restart Passenger
-
-After uploading files or installing packages, touch the restart file:
-
-```bash
-mkdir -p tmp && touch tmp/restart.txt
-```
-
-Or simply log out and back in to the IONOS Control Panel and toggle Python off/on.
+No manual SFTP, no forgetting to `chmod`, no drift between what's on disk
+locally and what's live.
 
 ---
 
 ## Troubleshooting
 
-**Blank page or 500 error**
-Check the Apache error log (usually in `logs/error.log` relative to your home directory, or visible in IONOS Control Panel → Logs).
+**Blank page / bare 500 with no traceback**
+This means the CGI process died before writing any output — Apache
+substitutes its own generic error page. Two known causes on this host:
 
-**`ModuleNotFoundError: No module named 'flask'`**
-The venv isn't being found. Double-check that `venv/bin/activate_this.py` exists after running the pip install step. If it doesn't exist, you're using Python ≥ 3.12 (which removed `activate_this.py`) — in that case, edit `passenger_wsgi.py` to point directly to the venv's `site-packages` directory.
+1. `index.cgi` lost its executable bit (SFTP sometimes strips it on
+   upload). Check: `ls -la index.cgi` — want `-rwxr-xr-x`. Fix: `chmod 755`.
+2. A crash happens at *import time*, before `index.cgi`'s own
+   try/except is entered — extremely unlikely now since `os.chdir(_here)`
+   runs first and the whole app run is wrapped in try/except, but if it
+   ever recurs, IONOS shared hosting doesn't expose `~/logs/error.log` to
+   this account; there's no Apache error log to `tail`. Use a throwaway
+   probe script that imports step-by-step and logs each step to a file
+   with `flush()`/`os.fsync()` after every line, so you can see the last
+   thing that succeeded even if the process is killed with zero output.
 
-**`PassengerEnabled` is not recognised**
-Passenger may not be enabled for your plan. Contact IONOS support and ask them to enable "Python / Passenger" for your hosting package.
+**Normal app errors** (anything that happens after the app successfully
+starts) get written to `error.log` next to `index.cgi` — `tail -f` it
+after reproducing:
+```bash
+ssh uXXXXXXXX@access.ionos.com 'tail -50 ~/samlemley.info/slipscript/error.log'
+```
+
+**`ModuleNotFoundError` for a new dependency**
+`deploy.sh` reinstalls `requirements.txt` on every deploy, so this
+shouldn't recur — but if you add a dependency and deploy manually,
+remember `venv/bin/pip install -r requirements.txt`.
 
 **Barcodes not scanning / API errors**
-Make sure your Alma API key has "Read" access to the Items API. Keys are created in Alma under **Configuration → General → Integration Profiles**.
+Alma API key needs Read (and, for barcode write-back, Read/Write) access
+to the Items API. Keys are managed in Alma under
+**Configuration → General → Integration Profiles**.

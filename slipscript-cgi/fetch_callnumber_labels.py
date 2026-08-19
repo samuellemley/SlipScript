@@ -70,7 +70,7 @@ REQUEST_DELAY_SECONDS = 0.1
 
 CSV_HEADERS = [
     "author", "short_title", "location", "call_number",
-    "volume", "copy_number", "barcode", "contents_title",
+    "volume", "copy_number", "barcode", "contents_title", "room",
 ]
 
 # ── Generated-barcode settings ─────────────────────────────────────────────────
@@ -584,6 +584,17 @@ def extract_row(item: dict) -> dict:
         n = int(copy_number)
         copy_number = f"COPY NO. {n}" if n > 1 else ""
 
+    # ── room ──
+    # Per-item room/drawer note for shelving locations that span more than
+    # one physical room (e.g. POSNER-SML across two vault rooms, or
+    # POSNER-FLT flat-file drawers). Not derivable from call number or
+    # location code — it's a manual judgment call (rarity/value for the
+    # vault, specific drawer for flat files), recorded by catalogers in
+    # Internal Note 1. Most items have none; only appended to the printed
+    # location line when present. Examples: "VAULT", "RM. 111",
+    # "RM. 112 (21)" (room + drawer number for flat files).
+    room = (item_data.get("internal_note_1") or "").strip()
+
     return {
         "author":      author,
         "short_title": short_title,
@@ -591,6 +602,7 @@ def extract_row(item: dict) -> dict:
         "call_number": call_number,
         "volume":      volume,
         "copy_number": copy_number,
+        "room":        room,
     }
 
 

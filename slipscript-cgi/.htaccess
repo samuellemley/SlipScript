@@ -9,6 +9,6 @@ RewriteRule ^(.*)$ index.cgi/$1 [L,QSA]
 
 DirectoryIndex index.cgi
 
-<FilesMatch "\.(env|cfg|ini|sh)$">
+<FilesMatch "\.(env|cfg|ini|sh|log)$">
     Require all denied
 </FilesMatch>

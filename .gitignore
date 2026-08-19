@@ -55,6 +55,9 @@ books.csv
 # ── Build / deploy artifacts (reproducible from source) ───────────────────────
 callnumber-strips-deploy/
 callnumber-strips-deploy.zip
+slipscript-cgi.zip
+slipscript-cgi 2/
+slipscript-cgi 2.zip
 
 # ── Licensed brand fonts (not ours to redistribute) ───────────────────────────
 # Drop the actual .otf/.ttf files locally per make_callnumber_strips.py's
