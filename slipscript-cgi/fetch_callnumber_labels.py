@@ -590,10 +590,10 @@ def extract_row(item: dict) -> dict:
     # POSNER-FLT flat-file drawers). Not derivable from call number or
     # location code — it's a manual judgment call (rarity/value for the
     # vault, specific drawer for flat files), recorded by catalogers in
-    # Internal Note 1. Most items have none; only appended to the printed
+    # Internal Note 2. Most items have none; only appended to the printed
     # location line when present. Examples: "VAULT", "RM. 111",
     # "RM. 112 (21)" (room + drawer number for flat files).
-    room = (item_data.get("internal_note_1") or "").strip()
+    room = (item_data.get("internal_note_2") or "").strip()
 
     return {
         "author":      author,
