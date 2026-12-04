@@ -32,7 +32,7 @@ way around.
 1. IONOS Control Panel → enable SSH + Python for the hosting package.
 2. SSH in and create the venv:
    ```bash
-   ssh uXXXXXXXX@access.ionos.com
+   ssh uXXXXXXXX@homeNNNNNNNNN.1and1-data.host   # Server/Host + User name from IONOS → SFTP & SSH
    cd ~/samlemley.info/slipscript   # or wherever your docroot subpath is
    python3 -m venv venv
    venv/bin/pip install -r requirements.txt
@@ -59,7 +59,9 @@ Edit `SSH_HOST` in `deploy.sh` once before the first run. It:
 - `rsync`s the folder to the server, preserving permissions and deleting
   stray files that shouldn't be there (old debug scripts, etc.)
 - re-runs `pip install -r requirements.txt` in case dependencies changed
-- re-asserts `chmod 755 index.cgi`
+- resets permissions on the server (755 dirs, 644 files, 755 `index.cgi`) —
+  rsync copies local permissions, and iCloud-synced copies can be
+  owner-only, which makes Apache serve a blank page
 - curls the live site afterward and tells you if it didn't come back 200
 
 No manual SFTP, no forgetting to `chmod`, no drift between what's on disk
@@ -68,6 +70,22 @@ locally and what's live.
 ---
 
 ## Troubleshooting
+
+**`cannot execute: required file not found` / 500 with no error.log after an IONOS upgrade**
+IONOS upgrades the system Python without notice (3.9 → 3.13 happened in
+late 2026). The venv then points at an interpreter that no longer matches
+its packages. `index.cgi` now uses `#!/usr/bin/python3` and picks the venv's
+`lib/pythonX.Y` folder from the running interpreter, so the only fix needed
+is rebuilding the venv:
+```bash
+ssh uXXXXXXXX@homeNNNNNNNNN.1and1-data.host 'cd ~/samlemley.info/slipscript && mv venv venv-old && python3 -m venv venv && venv/bin/pip install -r requirements.txt && chmod -R go+rX venv'
+```
+then run `deploy.sh` (it also removes `venv-old`). Check the server's
+version with `ls -l /usr/bin/python3*`.
+
+**Pasting multi-line commands after `ssh host`**
+Only the `ssh` line runs on the server; the rest run on your Mac once the
+session closes. Pass server commands in quotes: `ssh host 'cmd1 && cmd2'`.
 
 **Blank page / bare 500 with no traceback**
 This means the CGI process died before writing any output — Apache
@@ -88,7 +106,7 @@ substitutes its own generic error page. Two known causes on this host:
 starts) get written to `error.log` next to `index.cgi` — `tail -f` it
 after reproducing:
 ```bash
-ssh uXXXXXXXX@access.ionos.com 'tail -50 ~/samlemley.info/slipscript/error.log'
+ssh uXXXXXXXX@homeNNNNNNNNN.1and1-data.host 'tail -50 ~/samlemley.info/slipscript/error.log'
 ```
 
 **`ModuleNotFoundError` for a new dependency**

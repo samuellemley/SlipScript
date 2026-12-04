@@ -14,7 +14,7 @@
 
 set -euo pipefail
 
-SSH_HOST="CHANGE_ME@access.ionos.com"
+SSH_HOST="u81063709@home578180479.1and1-data.host"
 REMOTE_DIR="samlemley.info/slipscript"   # relative to your home dir on the server
 SITE_URL="https://samlemley.info/slipscript/"
 
@@ -37,8 +37,10 @@ rsync -avz --delete \
   --exclude 'ping.cgi' \
   "$SRC_DIR"/ "$SSH_HOST:~/$REMOTE_DIR/"
 
-echo "==> Making sure index.cgi is executable"
-ssh "$SSH_HOST" "chmod 755 ~/$REMOTE_DIR/index.cgi"
+echo "==> Fixing permissions (web-readable files, executable index.cgi)"
+# rsync -a copies local permissions, and iCloud-synced copies can be
+# owner-only (rw-------), which makes Apache serve a blank page.
+ssh "$SSH_HOST" "cd ~/$REMOTE_DIR && find . -path ./venv -prune -o -type d -exec chmod 755 {} + && find . -path ./venv -prune -o -type f -exec chmod 644 {} + && chmod 755 index.cgi"
 
 echo "==> Installing any new/updated dependencies"
 ssh "$SSH_HOST" "cd ~/$REMOTE_DIR && venv/bin/pip install -q -r requirements.txt"

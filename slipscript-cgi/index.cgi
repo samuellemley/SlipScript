@@ -1,4 +1,4 @@
-#!/usr/bin/python3.9
+#!/usr/bin/python3
 """
 index.cgi  —  CGI entry point for the Flask strip-generator app on IONOS
 shared hosting (no mod_passenger on this plan — see DEPLOY.md).
@@ -38,7 +38,13 @@ os.chdir(_here)
 sys.path.insert(0, _here)
 
 # 2. Make the venv's site-packages importable without activate_this.py.
-_venv_sp = os.path.join(_here, "venv", "lib", "python3.9", "site-packages")
+# Version comes from the running interpreter, not a hard-coded "3.9":
+# IONOS upgrades the system Python (3.9 -> 3.13 in late 2026) without
+# notice, and the venv must be rebuilt with whatever /usr/bin/python3 is.
+_venv_sp = os.path.join(
+    _here, "venv", "lib",
+    f"python{sys.version_info.major}.{sys.version_info.minor}", "site-packages",
+)
 if os.path.isdir(_venv_sp):
     sys.path.insert(0, _venv_sp)
 
