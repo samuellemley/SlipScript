@@ -419,7 +419,7 @@ def draw_trim_marks(
 
 def draw_barcode_verso_page(
     c: canvas.Canvas,
-    page_rows: List[Row],
+    page_rows: List[Optional[Row]],
     strips_per_page: int,
     page_w: float,
     page_h: float,
@@ -456,7 +456,7 @@ def draw_barcode_verso_page(
     for _ in range(20):
         fits = True
         for row in page_rows:
-            if not row.barcode:
+            if not row or not row.barcode:
                 continue
             probe = Code128(row.barcode, barWidth=bar_width, barHeight=bc_height,
                             humanReadable=False)
@@ -472,7 +472,7 @@ def draw_barcode_verso_page(
     label_font_size = fit_font_size(c, LIBRARY_LABEL, LABEL_FONT, max_bc_width)
 
     for col, row in enumerate(page_rows):
-        if not row.barcode:
+        if not row or not row.barcode:
             continue
 
         bc = Code128(
@@ -505,6 +505,31 @@ def draw_barcode_verso_page(
         c.restoreState()
 
 
+def stack_order(rows: List[Row], strips_per_sheet: int) -> List[Optional[Row]]:
+    """
+    Reorder rows for cut-and-stack collation.
+
+    Strips print in reading order across each sheet, so after the stack of
+    sheets is guillotined, each pile holds every Nth item rather than a
+    consecutive run. This lays items out down the pages instead: with P
+    sheets, item i goes on sheet (i % P) at position (i // P). Pile 1 (the
+    leftmost/first position on every sheet) then holds items 1..P in order,
+    pile 2 holds P+1..2P, and so on, so stacking pile 1 on pile 2 on pile 3…
+    restores the original (call-number) order with no hand sorting.
+
+    Returns a list of length P * strips_per_sheet; unused slots are None and
+    always fall at the end of the last pile.
+    """
+    n = len(rows)
+    if n == 0 or strips_per_sheet <= 1:
+        return list(rows)
+    pages = -(-n // strips_per_sheet)  # ceil
+    slots: List[Optional[Row]] = [None] * (pages * strips_per_sheet)
+    for i, row in enumerate(rows):
+        slots[(i % pages) * strips_per_sheet + (i // pages)] = row
+    return slots
+
+
 def make_pdf(
     rows: List[Row],
     out_path: Path,
@@ -516,6 +541,7 @@ def make_pdf(
     max_middle_lines: int = 8,
     with_barcodes: bool = False,
     miniature: bool = False,
+    collate: bool = False,
 ) -> None:
     if font_name is None:
         bundled = find_bundled_font()
@@ -597,6 +623,9 @@ def make_pdf(
 
     strips_per_sheet = _cols * _rows
 
+    if collate:
+        rows = stack_order(rows, strips_per_sheet)
+
     idx = 0
     while idx < len(rows):
         if show_trim_marks:
@@ -619,6 +648,8 @@ def make_pdf(
 
             row = rows[idx]
             idx += 1
+            if row is None:
+                continue  # empty slot left by stack_order
             page_strips.append((col, y_start, row))
 
             x = col * strip_w
@@ -794,7 +825,11 @@ def make_pdf(
 
                 c.showPage()
             else:
-                page_rows = [r for _, _, r in page_strips]
+                # Keep each barcode in its strip's column even when
+                # collation leaves some slots on the sheet empty.
+                page_rows: List[Optional[Row]] = [None] * _cols
+                for col, _, r in page_strips:
+                    page_rows[col] = r
                 draw_barcode_verso_page(
                     c=c,
                     page_rows=page_rows,
@@ -820,6 +855,8 @@ def main() -> None:
     ap.add_argument("--strips-per-page", type=int, default=4, help="Number of strips per page (default: 4)")
     ap.add_argument("--with-barcodes", action="store_true",
                     help="Add a barcode verso page after each strip page (requires 'barcode' column in CSV)")
+    ap.add_argument("--collate", action="store_true",
+                    help="Order strips for cut-and-stack so piles restack into input order")
     ap.add_argument("--font-size", type=float, default=None,
                     help="Fixed font size in points, same across every strip in every batch (default: 11.0)")
     ap.add_argument("--font-file", type=Path, default=None,
@@ -844,6 +881,7 @@ def main() -> None:
         strips_per_page=args.strips_per_page,
         show_trim_marks=not args.no_trim_marks,
         with_barcodes=args.with_barcodes,
+        collate=args.collate,
         font_size=args.font_size,
         font_name=font_name,
     )

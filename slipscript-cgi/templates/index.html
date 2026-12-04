@@ -374,6 +374,10 @@
           <label for="withBarcodes">barcode verso (short-edge duplex)</label>
         </div>
         <div class="opt">
+          <input type="checkbox" id="collate" checked />
+          <label for="collate" title="Keep sheets in print order (page 1 on top), cut, then stack pile 1 on pile 2 on pile 3…">collate for cut-and-stack</label>
+        </div>
+        <div class="opt">
           <input type="checkbox" id="miniature" onchange="onMiniatureChange()" />
           <label for="miniature">miniature book (10 per sheet, 2 × 5)</label>
         </div>
@@ -666,6 +670,7 @@
           with_barcodes:   document.getElementById('withBarcodes').checked,
           strips_per_page: parseInt(document.getElementById('stripsPerPage').value) || 4,
           miniature:       document.getElementById('miniature').checked,
+          collate:         document.getElementById('collate').checked,
         }),
       });
 

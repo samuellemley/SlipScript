@@ -158,6 +158,7 @@ def generate():
     with_barcodes  = bool(data.get("with_barcodes", False))
     strips_per_page = int(data.get("strips_per_page", 4))
     miniature      = bool(data.get("miniature", False))
+    collate        = bool(data.get("collate", False))
     font_size_raw  = data.get("font_size")
     font_size      = float(font_size_raw) if font_size_raw is not None else None
 
@@ -197,6 +198,7 @@ def generate():
         strips_per_page = strips_per_page,
         with_barcodes   = with_barcodes,
         miniature       = miniature,
+        collate         = collate,
         font_size       = font_size,
     )
 
